@@ -170,10 +170,15 @@ function info(file: string, options?: Options, bin?: string): Item {
   }
 }
 
+// Windows PowerShell 5.1 encodes redirected output with the system OEM code page (cp866 on Russian
+// Windows), while OpenCode decodes shell output as UTF-8. Switch both pipeline and console output to
+// UTF-8 so cmdlets and native commands agree with the decoder.
+const PS_UTF8 = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+
 export function args(file: string, command: string) {
   const n = name(file)
   if (n === "cmd") return ["/c", command]
-  if (ps(file)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+  if (ps(file)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${PS_UTF8}${command}`]
   // zsh aborts the whole line on an unmatched glob; pass it through literally as bash does.
   if (n === "zsh") return ["+o", "nomatch", "-c", command]
   return ["-c", command]
