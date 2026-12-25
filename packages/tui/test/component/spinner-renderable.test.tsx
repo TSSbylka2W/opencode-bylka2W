@@ -75,6 +75,12 @@ test("frames reset the glyph; autoplay and visibility stop and resume the ticks"
   expect(await spinner.step(1)).toBe("y")
 })
 
+test("a late frame spanning whole cycles advances one frame instead of repeating the glyph", async () => {
+  await using spinner = await mount(() => <spinner frames={["a", "b", "c", "d"]} interval={80} />)
+  expect(spinner.captureCharFrame()).toStartWith("a|")
+  expect(await spinner.step(320)).toBe("b")
+})
+
 test("requests its own frames while leaving the renderer idle, and stops when destroyed", async () => {
   const [shown, setShown] = createSignal(true)
   await using spinner = await mount(() => (

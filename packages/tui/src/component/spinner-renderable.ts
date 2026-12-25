@@ -9,7 +9,7 @@ import {
 } from "@opentui/core"
 import { extend } from "@opentui/solid"
 import { stringWidth } from "../util/string-width"
-import { SPINNER_FRAMES } from "./spinner-frames"
+import { advanceSpinnerFrame, SPINNER_FRAMES } from "./spinner-frames"
 
 export type ColorGenerator = (
   frameIndex: number,
@@ -94,7 +94,7 @@ export class SpinnerRenderable extends Renderable {
   }
 
   protected override onAnimationTick(_deltaTime: number, ticks: number) {
-    this.index = (this.index + ticks) % this.glyphs.length
+    this.index = advanceSpinnerFrame(this.frameTexts, this.index, ticks)
     this.requestRender()
   }
 

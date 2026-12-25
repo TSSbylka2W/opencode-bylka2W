@@ -132,6 +132,16 @@ test("a shimmer spinner steps its glyph by the tick count", async () => {
   expect((glyph() - first + SPINNER_FRAMES.length) % SPINNER_FRAMES.length).toBe(3)
 })
 
+test("a shimmer spinner does not repeat its glyph after a late frame spanning whole cycles", async () => {
+  await using app = await mount(() => <Spinner shimmer={SHIMMER}>work</Spinner>)
+  const glyph = () => SPINNER_FRAMES.indexOf(app.captureCharFrame().trim().split(" ")[0]!)
+  await app.run(80)
+  const first = glyph()
+  app.clock.advance(800)
+  await app.renderOnce()
+  expect((glyph() - first + SPINNER_FRAMES.length) % SPINNER_FRAMES.length).toBe(1)
+})
+
 // Steps are tick counts: one late frame lands on the same cell as steady frames. SEED_WORK's 32 ms step is exact in
 // floating point, so the two paths cannot differ by rounding.
 test("a one-cell spinner keeps up with the clock across a late frame", async () => {
