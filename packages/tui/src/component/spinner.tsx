@@ -4,7 +4,7 @@ import { useConfig } from "../config"
 import { onAnimationTick, type JSX } from "@opentui/solid"
 import type { RGBA } from "@opentui/core"
 import "./spinner-renderable"
-import { SPINNER_FRAMES } from "./spinner-frames"
+import { advanceSpinnerFrame, SPINNER_FRAMES } from "./spinner-frames"
 import { ShimmerText } from "./shimmer-text"
 
 export { SPINNER_FRAMES } from "./spinner-frames"
@@ -17,7 +17,7 @@ export function Spinner(props: { children?: JSX.Element; color?: RGBA; shimmer?:
   // The Solid hook is not bound to a node's draw: hidden with visible={false} it keeps ticking. Mount under <Show>.
   onAnimationTick(
     () => ((config.animations ?? true) && props.shimmer ? 1000 / 80 : undefined),
-    (_deltaTime, ticks) => setFrame((value) => (value + ticks) % SPINNER_FRAMES.length),
+    (_deltaTime, ticks) => setFrame((value) => advanceSpinnerFrame(SPINNER_FRAMES, value, ticks)),
   )
   // A bare spinner beside a long sibling shrinks to a fractional width that rounds to 0, so the
   // glyph paints on top of the row gap. Only a labeled spinner may shrink (to wrap its text).
