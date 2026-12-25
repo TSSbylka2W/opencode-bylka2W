@@ -108,6 +108,7 @@ import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/k
 
 import { DialogVariant } from "./component/dialog-variant"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
+import { createIdleMaintenance } from "./util/idle-cleanup"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
@@ -560,6 +561,21 @@ function App() {
       .environment({ sessionID: session.id, variables: terminalEnvironment.variables })
       .catch(toast.error)
   })
+  const idleBusy = () => {
+    if (data.session.active().length > 0) return true
+    if (route.data.type !== "session") return false
+    const sessionID = route.data.sessionID
+    const idleAt = data.session.get(sessionID)?.time.idle
+    return data.session.pending
+      .list(sessionID)
+      .some((item) => item.type !== "synthetic" && (idleAt === undefined || item.time.created > idleAt))
+  }
+  const idle = createIdleMaintenance({ renderer, busy: idleBusy })
+  createEffect(() => {
+    idleBusy()
+    idle.wake()
+  })
+  onCleanup(() => idle.dispose())
   const [layout, updateLayout] = useStorage().store<{ verticalTabsWidth?: number }>("layout", {
     initial: { verticalTabsWidth: SESSION_SIDEBAR_WIDTH },
   })

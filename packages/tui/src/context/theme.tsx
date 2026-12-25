@@ -35,6 +35,7 @@ import { useConfig, useNewDesigns } from "../config"
 import { useStorageOptional } from "./storage"
 import { DevTools } from "../devtools"
 import { configDirectories } from "../util/config-directories"
+import { registerTempCache } from "../util/idle-cleanup"
 
 const themePerformance = DevTools.register({ id: "theme-performance", title: "Theme performance" })
 export type ThemeError = { name: string; error: Error }
@@ -416,6 +417,7 @@ export function createSyntaxStyleMemo(factory: () => SyntaxStyle) {
   const renderer = useRenderer()
   const retained = new Set<SyntaxStyle>()
   let current: SyntaxStyle | undefined
+  const unregister = registerTempCache(() => current?.clearCache())
 
   const release = (style: SyntaxStyle) => {
     retained.add(style)
@@ -429,6 +431,7 @@ export function createSyntaxStyleMemo(factory: () => SyntaxStyle) {
   }
 
   onCleanup(() => {
+    unregister()
     if (current) release(current)
   })
 
