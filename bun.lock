@@ -853,6 +853,7 @@
     "esbuild",
   ],
   "patchedDependencies": {
+    "@opentui/core@0.9.18": "patches/@opentui%2Fcore@0.9.18.patch",
     "@ai-sdk/openai-compatible@2.0.41": "patches/@ai-sdk%2Fopenai-compatible@2.0.41.patch",
     "@modelcontextprotocol/client@2.4.0": "patches/@modelcontextprotocol%2Fclient@2.4.0.patch",
     "gcp-metadata@8.1.2": "patches/gcp-metadata@8.1.2.patch",

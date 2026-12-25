@@ -1,0 +1,50 @@
+diff --git a/chunk-bun-wrmbm557.js b/chunk-bun-wrmbm557.js
+--- a/chunk-bun-wrmbm557.js
++++ b/chunk-bun-wrmbm557.js
+@@ -20510,8 +20510,8 @@
+   nextRenderBuffer;
+   currentRenderBuffer;
+   _isRunning = false;
+-  _targetFps = 30;
+-  _maxFps = 60;
++  _targetFps = 144;
++  _maxFps = 144;
+   automaticMemorySnapshot = false;
+   memorySnapshotInterval;
+   memorySnapshotTimer = null;
+@@ -20833,8 +20833,8 @@
+         "SIGBUS"
+       ];
+       this.resizeDebounceDelay = config.debounceDelay || 100;
+-      this.targetFps = config.targetFps || 30;
+-      this.maxFps = config.maxFps || 60;
++      this.targetFps = config.targetFps || 144;
++      this.maxFps = config.maxFps || 144;
+       this.clock = config.clock ?? new SystemClock2;
+       this.themeModeState = new RendererThemeMode({
+         queryThemeColors: () => {
+diff --git a/chunk-node-v51srna3.js b/chunk-node-v51srna3.js
+--- a/chunk-node-v51srna3.js
++++ b/chunk-node-v51srna3.js
+@@ -20509,8 +20509,8 @@
+   nextRenderBuffer;
+   currentRenderBuffer;
+   _isRunning = false;
+-  _targetFps = 30;
+-  _maxFps = 60;
++  _targetFps = 144;
++  _maxFps = 144;
+   automaticMemorySnapshot = false;
+   memorySnapshotInterval;
+   memorySnapshotTimer = null;
+@@ -20832,8 +20832,8 @@
+         "SIGBUS"
+       ];
+       this.resizeDebounceDelay = config.debounceDelay || 100;
+-      this.targetFps = config.targetFps || 30;
+-      this.maxFps = config.maxFps || 60;
++      this.targetFps = config.targetFps || 144;
++      this.maxFps = config.maxFps || 144;
+       this.clock = config.clock ?? new SystemClock2;
+       this.themeModeState = new RendererThemeMode({
+         queryThemeColors: () => {
