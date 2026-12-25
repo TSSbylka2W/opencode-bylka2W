@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 
-import { ensurePluginRuntime } from "@opencode/plugin/runtime"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Cause, Effect } from "effect"
 import { defaultTeardown, getErrorReported } from "effect/Runtime"
@@ -34,8 +33,6 @@ process.env.no_proxy = noProxy
 
 // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
 delete process.env.OSC7577_TOKEN
-
-ensurePluginRuntime()
 
 if (process.env.OPENCODE_SSH_ASKPASS_PORT) {
   const { askpass } = await import("./ssh-askpass")

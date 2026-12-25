@@ -1,102 +1,25 @@
 import { onCleanup, onMount } from "solid-js"
 import { createStore } from "solid-js/store"
-import { Option, Schema, SchemaGetter } from "effect"
+import { Option } from "effect"
 import { isRecord } from "../util/record"
 import { useTuiPaths } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { editorIntegration } from "../editor"
+import type { EditorMention, EditorSelection, EditorServerInfo, JsonRpcMessage } from "./editor-schema"
+
+export type { EditorMention, EditorSelection } from "./editor-schema"
+export type EditorLabelState = "pending" | "sent" | "none"
 
 const MCP_PROTOCOL_VERSION = "2025-11-25"
 
-const JsonRpcMessageSchema = Schema.Struct({
-  id: Schema.optional(Schema.Union([Schema.Number, Schema.String, Schema.Null])),
-  method: Schema.optional(Schema.String),
-  params: Schema.optional(Schema.Unknown),
-  result: Schema.optional(Schema.Unknown),
-  error: Schema.optional(
-    Schema.Struct({
-      code: Schema.optional(Schema.Number),
-      message: Schema.optional(Schema.String),
-    }),
-  ),
-})
+let editorSchema: Promise<typeof import("./editor-schema")> | undefined
 
-const PositionSchema = Schema.Struct({
-  line: Schema.Number,
-  character: Schema.Number,
-})
-
-const EditorSelectionRangeSchema = Schema.Struct({
-  text: Schema.String,
-  selection: Schema.Struct({
-    start: PositionSchema,
-    end: PositionSchema,
-  }),
-})
-
-const EditorSelectionRangesSchema = Schema.Struct({
-  filePath: Schema.String,
-  source: Schema.optional(Schema.Literals(["websocket", "zed"])),
-  ranges: Schema.mutable(Schema.Array(EditorSelectionRangeSchema).check(Schema.isMinLength(1))),
-})
-
-const EditorSelectionSchema = Schema.Union([
-  EditorSelectionRangesSchema,
-  Schema.Struct({
-    text: Schema.String,
-    filePath: Schema.String,
-    source: Schema.optional(Schema.Literals(["websocket", "zed"])),
-    selection: Schema.Struct({
-      start: PositionSchema,
-      end: PositionSchema,
-    }),
-  }),
-]).pipe(
-  Schema.decodeTo(EditorSelectionRangesSchema, {
-    decode: SchemaGetter.transform((value) =>
-      "ranges" in value
-        ? value
-        : {
-            filePath: value.filePath,
-            source: value.source,
-            ranges: [
-              {
-                text: value.text,
-                selection: value.selection,
-              },
-            ],
-          },
-    ),
-    encode: SchemaGetter.passthrough({ strict: false }),
-  }),
-)
-
-const EditorMentionSchema = Schema.Struct({
-  filePath: Schema.String,
-  lineStart: Schema.Number,
-  lineEnd: Schema.Number,
-})
-
-const EditorServerInfoSchema = Schema.Struct({
-  protocolVersion: Schema.optional(Schema.String),
-  serverInfo: Schema.optional(
-    Schema.Struct({
-      name: Schema.optional(Schema.String),
-      version: Schema.optional(Schema.String),
-    }),
-  ),
-})
-
-const decodeJsonRpcMessage = Schema.decodeUnknownOption(JsonRpcMessageSchema)
-const decodeEditorSelection = Schema.decodeUnknownOption(EditorSelectionSchema)
-const decodeEditorMention = Schema.decodeUnknownOption(EditorMentionSchema)
-const decodeEditorServerInfo = Schema.decodeUnknownOption(EditorServerInfoSchema)
-
-type JsonRpcMessage = Schema.Schema.Type<typeof JsonRpcMessageSchema>
-export type EditorSelection = Schema.Schema.Type<typeof EditorSelectionSchema>
-export type EditorMention = Schema.Schema.Type<typeof EditorMentionSchema>
-export type EditorLabelState = "pending" | "sent" | "none"
-type EditorServerInfo = Schema.Schema.Type<typeof EditorServerInfoSchema>
+function loadEditorSchema() {
+  return (editorSchema ??= import("./editor-schema").catch((error) => {
+    editorSchema = undefined
+    throw error
+  }))
+}
 
 type EditorConnection = {
   url: string
@@ -170,7 +93,7 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
       send({ id: requestID, method, params })
     }
 
-    const connect = () => {
+    const connect = async () => {
       if (closed) return
 
       const connection = resolveEditorConnection(directory, port, editor.connection)
@@ -186,12 +109,11 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
           return
         }
 
-        zedSelection ??= editor
-          .selection(directory)
-          .then((result) => {
+        zedSelection ??= Promise.all([editor.selection(directory), loadEditorSchema()])
+          .then(([result, schema]) => {
             if (closed || socket) return
             if (!isRecord(result) || result.type === "unavailable") return
-            const decoded = result.type === "selection" ? decodeEditorSelection(result.selection) : Option.none()
+            const decoded = result.type === "selection" ? schema.decodeEditorSelection(result.selection) : Option.none()
             const selection = Option.getOrUndefined(decoded)
             const key = editorSelectionKey(selection)
             if (key !== lastZedSelectionKey) {
@@ -209,6 +131,15 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
         scheduleZedPoll()
         return
       }
+
+      let schema: typeof import("./editor-schema")
+      try {
+        schema = await loadEditorSchema()
+      } catch {
+        if (!closed) scheduleReconnect()
+        return
+      }
+      if (closed) return
 
       setStore("status", "connecting")
       const current = openEditorSocket(connection, WebSocketImpl)
@@ -230,16 +161,17 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
       })
 
       current.addEventListener("message", (event) => {
-        const message = parseMessage(event.data)
+        const message = parseMessage(event.data, schema.decodeJsonRpcMessage)
         if (!message) return
 
-        const selection = message.method === "selection_changed" ? decodeEditorSelection(message.params) : Option.none()
+        const selection =
+          message.method === "selection_changed" ? schema.decodeEditorSelection(message.params) : Option.none()
         if (Option.isSome(selection)) {
           setSelection({ ...selection.value, source: "websocket" })
           return
         }
 
-        const mention = message.method === "at_mentioned" ? decodeEditorMention(message.params) : Option.none()
+        const mention = message.method === "at_mentioned" ? schema.decodeEditorMention(message.params) : Option.none()
         if (Option.isSome(mention)) {
           mentionListeners.forEach((listener) => listener(mention.value))
           return
@@ -253,7 +185,7 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
         pending.delete(message.id)
         if (message.error) return
 
-        const initialize = method === "initialize" ? decodeEditorServerInfo(message.result) : Option.none()
+        const initialize = method === "initialize" ? schema.decodeEditorServerInfo(message.result) : Option.none()
         if (Option.isSome(initialize)) {
           setStore("server", initialize.value)
           send({ method: "notifications/initialized" })
@@ -397,11 +329,14 @@ function openEditorSocket(connection: EditorConnection, WebSocketImpl: typeof We
   } as any)
 }
 
-function parseMessage(value: unknown) {
+function parseMessage(
+  value: unknown,
+  decode: (input: unknown) => Option.Option<JsonRpcMessage>,
+) {
   if (typeof value !== "string") return
 
   try {
-    return Option.getOrUndefined(decodeJsonRpcMessage(JSON.parse(value)))
+    return Option.getOrUndefined(decode(JSON.parse(value)))
   } catch {
     return
   }

@@ -9,27 +9,32 @@ import SidebarTodo from "../feature-plugins/sidebar/todo"
 import DiffViewer from "../feature-plugins/system/diff-viewer"
 import Notifications from "../feature-plugins/system/notifications"
 import Plugins from "../feature-plugins/system/plugins"
-import Storybook from "../feature-plugins/system/storybook"
 import Stats from "../feature-plugins/system/stats"
 import Latex from "@opencode/latex/plugin"
 import Merman from "@opencode/merman/plugin"
 
-export const builtins = [
-  HomeFooter,
-  PromptFooter,
-  PromptBtw,
-  SidebarContext,
-  SidebarLimit,
-  SidebarMcp,
-  SidebarTodo,
-  SidebarFooter,
-  Notifications,
-  Plugins,
-  Stats,
-  Merman,
-  Latex,
+export async function loadBuiltins() {
+  const builtins = [
+    HomeFooter,
+    PromptFooter,
+    PromptBtw,
+    SidebarContext,
+    SidebarLimit,
+    SidebarMcp,
+    SidebarTodo,
+    SidebarFooter,
+    Notifications,
+    Plugins,
+    Stats,
+    Merman,
+    Latex,
+    DiffViewer,
+  ]
   // The storybook is a development tool; keep its route and palette commands out of
   // normal launches and register it only for OPENCODE_STORY runs.
-  ...(process.env.OPENCODE_STORY ? [Storybook] : []),
-  DiffViewer,
-]
+  if (process.env.OPENCODE_STORY) {
+    const { default: Storybook } = await import("../feature-plugins/system/storybook")
+    builtins.splice(-1, 0, Storybook)
+  }
+  return builtins
+}

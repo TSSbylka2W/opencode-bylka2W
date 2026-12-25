@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { Host } from "./host.js"
-import { provides } from "./runtime.js"
+import { ensurePluginRuntime, provides } from "./runtime.js"
 import { localSource } from "./source.js"
 import { missingPackageTarget } from "./source.package.js"
+
+ensurePluginRuntime()
 
 let generation = Date.now()
 

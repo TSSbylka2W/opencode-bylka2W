@@ -17,11 +17,10 @@ import path from "path"
 import { stat } from "fs/promises"
 import { fileURLToPath } from "url"
 import type { InlineMathRenderer, Page } from "@opencode/plugin/tui/context"
-import { Host } from "@opencode/plugin/host"
+import type { Host } from "@opencode/plugin/host"
 import { resolveSlots, type Claim } from "./structure"
 import { createStore, produce, reconcile as reconcileStore, unwrap } from "solid-js/store"
 import { isDeepEqual } from "remeda"
-import "#runtime-plugin-support"
 import { useConfig } from "../config"
 import { useTuiLifecycle } from "../context/runtime"
 import { useClient } from "../context/client"
@@ -95,6 +94,23 @@ type Desired = Pick<Registration, "plugin" | "source" | "target" | "version" | "
 type Trace = <T>(stage: string, tags: LogTags, task: () => Promise<T>) => Promise<T>
 
 const PluginContext = createContext<Value>()
+
+let runtimePluginSupport: Promise<unknown> | undefined
+let hostModule: Promise<typeof import("@opencode/plugin/host")> | undefined
+
+function loadRuntimePluginSupport() {
+  return (runtimePluginSupport ??= import("#runtime-plugin-support").catch((error) => {
+    runtimePluginSupport = undefined
+    throw error
+  }))
+}
+
+function loadHost() {
+  return (hostModule ??= import("@opencode/plugin/host").catch((error) => {
+    hostModule = undefined
+    throw error
+  }))
+}
 
 export function PluginProvider(props: ParentProps<{ packages: PackageSource; directories: string[] }>) {
   const host = usePluginHost()
@@ -327,7 +343,8 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
 
     // Resolve: fold entries into one desired generation. A source that fails
     // to import keeps its running previous version and only reports failure.
-    const { builtins } = await import("./builtins")
+    const { loadBuiltins } = await import("./builtins")
+    const builtins = await loadBuiltins()
     const desired = new Map<string, Desired>()
     for (const plugin of builtins)
       desired.set(plugin.id, { plugin, source: "builtin", version: "builtin", enabled: true })
@@ -682,6 +699,7 @@ async function resolvePlugin(
   // version needs no re-resolution (which could otherwise hit npm).
   if (!local && previous && sameOptions(previous.options, options))
     return { status: "unchanged" as const, plugin: previous.plugin, version: previous.version }
+  const [, Host] = await Promise.all([loadRuntimePluginSupport(), loadHost()])
   const target = local
     ? { directory: fileURLToPath(local) }
     : await trace("prepare", { reconciliation, target: spec, install }, () => packages.prepare(spec, install))

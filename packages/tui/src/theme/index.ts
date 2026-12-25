@@ -39,16 +39,34 @@ export function getOpenCodeClassicTheme() {
 
 function listThemes(): Record<string, ThemeDocumentSource> {
   // Priority: defaults < custom files < generated system.
-  const themes: Record<string, ThemeDocumentSource> = {
-    ...DEFAULT_THEMES,
-    opencode: getOpenCodeTheme(),
-    "opencode-classic": getOpenCodeClassicTheme(),
-    ...customThemes,
+  const themes: Record<string, ThemeDocumentSource> = {}
+  for (const key of Object.keys(DEFAULT_THEMES)) {
+    Object.defineProperty(themes, key, {
+      enumerable: true,
+      configurable: true,
+      get: () => customThemes[key] ?? DEFAULT_THEMES[key]!,
+    })
   }
-  return {
-    ...themes,
-    system: systemTheme ?? themes.system ?? themes.opencode,
+  Object.defineProperty(themes, "opencode", {
+    enumerable: true,
+    configurable: true,
+    get: () => customThemes.opencode ?? getOpenCodeTheme(),
+  })
+  Object.defineProperty(themes, "opencode-classic", {
+    enumerable: true,
+    configurable: true,
+    get: () => customThemes["opencode-classic"] ?? getOpenCodeClassicTheme(),
+  })
+  for (const [key, value] of Object.entries(customThemes)) {
+    if (!Object.hasOwn(themes, key)) themes[key] = value
   }
+  const configuredSystem = Object.hasOwn(customThemes, "system") ? customThemes.system : undefined
+  Object.defineProperty(themes, "system", {
+    enumerable: true,
+    configurable: true,
+    get: () => systemTheme ?? configuredSystem ?? themes.opencode,
+  })
+  return themes
 }
 
 function syncThemes() {

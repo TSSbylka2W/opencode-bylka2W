@@ -5,7 +5,6 @@ import os from "node:os"
 import path from "node:path"
 import { spawn } from "node:child_process"
 import type { Stream } from "node:stream"
-import { resolveZedDbPath, resolveZedSelection } from "./editor-zed"
 
 export { normalizePromptContent } from "./prompt/content"
 
@@ -82,5 +81,8 @@ export function discoverEditorConnection(directory: string) {
 
 export const editorIntegration = {
   connection: discoverEditorConnection,
-  selection: (directory: string) => resolveZedSelection(resolveZedDbPath() ?? "", directory),
+  selection: async (directory: string) => {
+    const { resolveZedDbPath, resolveZedSelection } = await import("./editor-zed")
+    return resolveZedSelection(resolveZedDbPath() ?? "", directory)
+  },
 }
