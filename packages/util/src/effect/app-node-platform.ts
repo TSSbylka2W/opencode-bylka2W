@@ -2,7 +2,7 @@
 // ioredis, and node:sqlite, which runtimes such as workerd cannot load.
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import * as NodePath from "@effect/platform-node/NodePath"
-import { Effect, FileSystem, Layer, Path } from "effect"
+import { Context, Effect, FileSystem, Layer, Path } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { makeGlobalNode } from "./app-node.js"
 
@@ -23,6 +23,19 @@ export const fetchLayer = (fetch?: Fetch) =>
     }),
   )
 export const httpFetch = makeGlobalNode({ service: FetchHttpClient.Fetch, layer: fetchLayer(), deps: [] })
+export const CurrentRequestSignal = Context.Reference<AbortSignal | undefined>(
+  "@opencode/util/HttpClient/CurrentRequestSignal",
+  { defaultValue: () => undefined },
+)
+const withSignal = (fetch: Fetch, signal: AbortSignal): typeof globalThis.fetch =>
+  Object.assign(
+    (input: Parameters<Fetch>[0], init?: RequestInit) =>
+      fetch(input, {
+        ...init,
+        signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+      }),
+    { preconnect: (fetch as typeof globalThis.fetch).preconnect },
+  )
 // Provided per request, so a caller's context can't swap `httpFetch` for another fetch.
 export const httpClient = makeGlobalNode({
   service: HttpClient.HttpClient,
@@ -31,7 +44,13 @@ export const httpClient = makeGlobalNode({
     Effect.gen(function* () {
       const fetch = yield* FetchHttpClient.Fetch
       const client = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer))
-      return HttpClient.transformResponse(client, Effect.provideService(FetchHttpClient.Fetch, fetch))
+      return HttpClient.transformResponse(client, (effect) =>
+        Effect.gen(function* () {
+          const signal = yield* CurrentRequestSignal
+          const effective = signal === undefined ? fetch : withSignal(fetch, signal)
+          return yield* effect.pipe(Effect.provideService(FetchHttpClient.Fetch, effective))
+        }),
+      )
     }),
   ),
   deps: [httpFetch],

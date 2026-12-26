@@ -2131,25 +2131,55 @@ describe("ModelResolver", () => {
   )
 
   it.effect("waits 10 minutes for headers from Gemini and DeepSeek models unless settings say otherwise", () =>
-    Effect.gen(function* () {
-      const timeout = (providerID: string, family: string | undefined, settings: Info["settings"] = {}) =>
-        ModelResolver.fromCatalogModel(
-          model("@opencode/ai/providers/openai-compatible", {
-            providerID: Provider.ID.make(providerID),
-            family,
-            settings: { baseURL: "https://compatible.example/v1", apiKey: "secret", ...settings },
-          }),
-        ).pipe(Effect.map((resolved) => resolved.options?.http?.timeout))
+    withEnv({ OPENCODE_HEADERS_TIMEOUT_MS: undefined }, () =>
+      Effect.gen(function* () {
+        const timeout = (providerID: string, family: string | undefined, settings: Info["settings"] = {}) =>
+          ModelResolver.fromCatalogModel(
+            model("@opencode/ai/providers/openai-compatible", {
+              providerID: Provider.ID.make(providerID),
+              family,
+              settings: { baseURL: "https://compatible.example/v1", apiKey: "secret", ...settings },
+            }),
+          ).pipe(Effect.map((resolved) => resolved.options?.http?.timeout))
 
-      expect(yield* timeout("google-vertex", "gemini")).toMatchObject({ headers: 600_000 })
-      expect(yield* timeout("opencode", "gemini-pro")).toMatchObject({ headers: 600_000 })
-      expect(yield* timeout("deepseek", "deepseek-flash")).toMatchObject({ headers: 600_000 })
-      expect(yield* timeout("opencode-go", "deepseek-pro")).toMatchObject({ headers: 600_000 })
-      expect(yield* timeout("opencode", "claude-sonnet")).toMatchObject({ headers: 300_000 })
-      expect(yield* timeout("opencode", undefined)).toMatchObject({ headers: 300_000 })
-      expect(yield* timeout("google-vertex", "gemini", { headerTimeout: 120_000 })).toMatchObject({ headers: 120_000 })
-      expect(yield* timeout("deepseek", "deepseek-flash", { headerTimeout: false })).toMatchObject({ headers: false })
-    }),
+        expect(yield* timeout("google-vertex", "gemini")).toMatchObject({ headers: 600_000 })
+        expect(yield* timeout("opencode", "gemini-pro")).toMatchObject({ headers: 600_000 })
+        expect(yield* timeout("deepseek", "deepseek-flash")).toMatchObject({ headers: 600_000 })
+        expect(yield* timeout("opencode-go", "deepseek-pro")).toMatchObject({ headers: 600_000 })
+        expect(yield* timeout("opencode", "claude-sonnet")).toMatchObject({ headers: 10_000 })
+        expect(yield* timeout("opencode", undefined)).toMatchObject({ headers: 10_000 })
+        expect(yield* timeout("google-vertex", "gemini", { headerTimeout: 120_000 })).toMatchObject({
+          headers: 120_000,
+        })
+        expect(yield* timeout("deepseek", "deepseek-flash", { headerTimeout: false })).toMatchObject({
+          headers: false,
+        })
+      }),
+    ),
+  )
+
+  it.effect("applies OPENCODE_HEADERS_TIMEOUT_MS unless provider settings set headerTimeout", () =>
+    withEnv({ OPENCODE_HEADERS_TIMEOUT_MS: "4500" }, () =>
+      Effect.gen(function* () {
+        const timeout = (providerID: string, family: string | undefined, settings: Info["settings"] = {}) =>
+          ModelResolver.fromCatalogModel(
+            model("@opencode/ai/providers/openai-compatible", {
+              providerID: Provider.ID.make(providerID),
+              family,
+              settings: { baseURL: "https://compatible.example/v1", apiKey: "secret", ...settings },
+            }),
+          ).pipe(Effect.map((resolved) => resolved.options?.http?.timeout))
+
+        expect(yield* timeout("google-vertex", "gemini")).toMatchObject({ headers: 4_500 })
+        expect(yield* timeout("opencode", "claude-sonnet")).toMatchObject({ headers: 4_500 })
+        expect(yield* timeout("google-vertex", "gemini", { headerTimeout: 120_000 })).toMatchObject({
+          headers: 120_000,
+        })
+        expect(yield* timeout("google-vertex", "gemini", { headerTimeout: false })).toMatchObject({
+          headers: false,
+        })
+      }),
+    ),
   )
 
   it.effect("defaults opencode and opencode-go models on https opencode.ai hosts to gzip", () =>

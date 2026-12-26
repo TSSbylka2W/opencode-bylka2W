@@ -3,6 +3,7 @@ export * as ModelResolver from "./model-resolver.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import {
   ai,
+  AI,
   type LanguageModel,
   type DecisionModel,
   type ImageModel,
@@ -662,6 +663,28 @@ export const layer = Layer.effect(
         credential,
         dependencies,
       )
+      const settings = Provider.isAISDK(runtimeInfo.package)
+        ? yield* prepareProviderSettings(
+            runtimeInfo,
+            Provider.mergeOverlay(
+              runtimeInfo.settings,
+              nativeCredentialSettings(runtimeInfo, runtimeInfo.package ?? "", credential),
+            ) ?? {},
+          )
+        : (runtimeInfo.settings ?? {})
+      const baseURL = Provider.isAISDK(runtimeInfo.package)
+        ? typeof settings.baseURL === "string"
+          ? settings.baseURL
+          : undefined
+        : model.api.baseURL
+      const fetch = Provider.isAISDK(runtimeInfo.package)
+        ? AISDK.requestFetch(settings, {
+            providerID: runtimeInfo.providerID,
+            baseURL,
+            headers: runtimeInfo.headers,
+          })
+        : undefined
+      if (baseURL !== undefined) AI.preconnect(fetch ?? globalThis.fetch, baseURL)
       return {
         model,
         ref: Ref.make({
@@ -678,7 +701,7 @@ export const layer = Layer.effect(
         // The WebSocket transport can't present a client certificate, so `tls` keeps the model on HTTP.
         transport: Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
-        fetch: Provider.isAISDK(runtimeInfo.package) ? AISDK.requestFetch(runtimeInfo.settings ?? {}) : undefined,
+        fetch,
       }
     })
     const loadMedia = Effect.fnUntraced(function* <K extends MediaModel["kind"]>(ref: Ref, kind: K) {
