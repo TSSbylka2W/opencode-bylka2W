@@ -7,6 +7,7 @@ import { MediaClient } from "./media-client.js"
 import { ProviderShared } from "./protocols/shared.js"
 import { textOperations } from "./route/client.js"
 import { RequestExecutor, type HttpMiddleware } from "./route/executor.js"
+import { preconnect } from "./route/preconnect.js"
 import { collectSpeechResponse, type SpeechEvent, type SpeechRequest, type SpeechResponse } from "./speech.js"
 import {
   collectTranscriptionResponse,
@@ -110,5 +111,7 @@ export const withMiddleware = RequestExecutor.withMiddleware
  * reads it; the default fetch client ignores it.
  */
 export const CurrentTls = RequestExecutor.CurrentTls
+export const CurrentAbortController = RequestExecutor.CurrentAbortController
+export { preconnect }
 
 export * as AI from "./ai.js"

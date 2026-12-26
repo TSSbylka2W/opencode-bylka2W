@@ -510,15 +510,15 @@ describe("ai.video / transient read failures", () => {
             layer((input) =>
               Effect.gen(function* () {
                 const { nth } = yield* observe(calls, input)
-                return nth === 1 ? failure(input, 429, { "retry-after": "10" }) : json(input, done)
+                return nth === 1 ? failure(input, 429, { "retry-after": "20" }) : json(input, done)
               }),
             ),
           ),
         ),
       )
       // The request's own timeout sleeps too; wait for the retry-after one.
-      yield* Queue.take(watched.sleeps).pipe(Effect.repeat({ until: (slept) => Duration.toSeconds(slept) === 10 }))
-      yield* TestClock.adjust("9 seconds")
+      yield* Queue.take(watched.sleeps).pipe(Effect.repeat({ until: (slept) => Duration.toSeconds(slept) === 20 }))
+      yield* TestClock.adjust("19 seconds")
       expect(calls).toHaveLength(1)
       yield* TestClock.adjust("1 second")
       expect(yield* Fiber.join(watched.fiber)).toEqual({ status: "completed" })

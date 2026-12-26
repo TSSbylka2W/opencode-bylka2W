@@ -64,7 +64,14 @@ export const HttpTimeout = Schema.Union([Schema.Number.check(Schema.isGreaterTha
 export type HttpTimeout = Schema.Schema.Type<typeof HttpTimeout>
 
 /** Applied to `timeout.headers` when a request leaves it unset. */
-export const DEFAULT_HTTP_TIMEOUT_MS = 300_000
+export const DEFAULT_HTTP_TIMEOUT_MS = 10_000
+
+export const headersTimeoutMs = () => {
+  const raw = process.env.OPENCODE_HEADERS_TIMEOUT_MS?.trim()
+  if (!raw) return DEFAULT_HTTP_TIMEOUT_MS
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_HTTP_TIMEOUT_MS
+}
 
 /**
  * Applied to `timeout.chunk` when a request leaves it unset. Some providers, such as DeepSeek, have specifically asked
@@ -162,13 +169,17 @@ export const timeoutConfig = <Time extends Duration.Input>(
   timeout: RequestTimeout<Time> | undefined,
 ): TimeoutConfig<Time> => (isTimeoutConfig(timeout) ? timeout : { total: timeout })
 
-const DEFAULT_HTTP_TIMEOUT = Duration.millis(DEFAULT_HTTP_TIMEOUT_MS)
 const DEFAULT_CHUNK_TIMEOUT = Duration.millis(DEFAULT_CHUNK_TIMEOUT_MS)
 export const DEFAULT_TIMEOUTS: Timeouts = {
   total: Duration.infinity,
-  headers: DEFAULT_HTTP_TIMEOUT,
+  headers: Duration.millis(DEFAULT_HTTP_TIMEOUT_MS),
   chunk: DEFAULT_CHUNK_TIMEOUT,
 }
+export const defaultTimeouts = (): Timeouts => ({
+  total: Duration.infinity,
+  headers: Duration.millis(headersTimeoutMs()),
+  chunk: DEFAULT_CHUNK_TIMEOUT,
+})
 
 const DURATION_FIELDS = new Set([
   "weeks",
@@ -221,16 +232,24 @@ const parseTimeoutValue = (value: unknown, fallback: Duration.Duration): Option.
  * Unlike headers and chunks, `total` has no default, and a zero `total` means no whole-request limit, as it always has.
  */
 export const parseTimeouts = (timeout: unknown): Option.Option<Timeouts> => {
-  if (timeout === undefined) return Option.some(DEFAULT_TIMEOUTS)
+  const fallbackHeaders = Duration.millis(headersTimeoutMs())
+  if (timeout === undefined) return Option.some(defaultTimeouts())
   const config: TimeoutConfig<unknown> = isTimeoutConfig(timeout as RequestTimeout)
     ? (timeout as TimeoutConfig<unknown>)
     : { total: timeout }
-  const total = parseTimeoutValue(config.total, Duration.infinity)
-  const headers = parseTimeoutValue(config.headers, DEFAULT_HTTP_TIMEOUT)
+  const parsedTotal = parseTimeoutValue(config.total, Duration.infinity)
+  const headersFallback =
+    Option.isSome(parsedTotal) &&
+    Duration.isFinite(parsedTotal.value) &&
+    !Duration.isZero(parsedTotal.value) &&
+    config.headers === undefined
+      ? Duration.infinity
+      : fallbackHeaders
+  const headers = parseTimeoutValue(config.headers, headersFallback)
   const chunk = parseTimeoutValue(config.chunk, DEFAULT_CHUNK_TIMEOUT)
-  if (Option.isNone(total) || Option.isNone(headers) || Option.isNone(chunk)) return Option.none()
+  if (Option.isNone(parsedTotal) || Option.isNone(headers) || Option.isNone(chunk)) return Option.none()
   return Option.some({
-    total: Duration.isZero(total.value) ? Duration.infinity : total.value,
+    total: Duration.isZero(parsedTotal.value) ? Duration.infinity : parsedTotal.value,
     headers: headers.value,
     chunk: chunk.value,
   })

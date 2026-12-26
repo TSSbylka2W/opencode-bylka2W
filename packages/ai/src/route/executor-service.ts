@@ -1,7 +1,9 @@
 import { Cause, Context, Effect, Option, Schema, Stream } from "effect"
 import { HttpClientError, type Headers, type HttpClientRequest, type HttpClientResponse } from "effect/http"
 import { AIError, HttpContext } from "../schema/errors.js"
-import { DEFAULT_TIMEOUTS, type ClientTls, type Timeouts } from "../schema/options.js"
+import { type ClientTls, type Timeouts } from "../schema/options.js"
+import { StreamIdleTimeoutError, streamIdleTimeoutMs } from "./stream-idle-timeout.js"
+import { NetworkChangedError } from "./network-watch.js"
 
 // The service tag lives in its own leaf module so `Media.Asset` (imported by the schema layer) can require the
 // executor without pulling the full executor implementation, and therefore the schema barrel, into a cycle.
@@ -38,9 +40,13 @@ export const CurrentTls = Context.Reference<ClientTls | undefined>("@opencode/ai
  * through `withTimeout`; by default it holds the defaults (`DEFAULT_HTTP_TIMEOUT_MS` for headers,
  * `DEFAULT_CHUNK_TIMEOUT_MS` between response chunks, no whole-request limit).
  */
-export const CurrentTimeout = Context.Reference<Timeouts>("@opencode/ai/RequestExecutor/CurrentTimeout", {
-  defaultValue: () => DEFAULT_TIMEOUTS,
+export const CurrentTimeout = Context.Reference<Timeouts | undefined>("@opencode/ai/RequestExecutor/CurrentTimeout", {
+  defaultValue: () => undefined,
 })
+export const CurrentAbortController = Context.Reference<AbortController | undefined>(
+  "@opencode/ai/RequestExecutor/CurrentAbortController",
+  { defaultValue: () => undefined },
+)
 export type Service = RequestExecutorService
 
 /**
@@ -220,19 +226,44 @@ export const httpError = (input: {
   const code = native?.code
   const detail = native && transportDetail(native)
   const message = detail ?? (input.error instanceof Error ? input.error.message : undefined)
+  const changed =
+    causeChain(input.error).find((item) => item instanceof NetworkChangedError) ??
+    causeChain(source).find((item) => item instanceof NetworkChangedError)
+  if (changed instanceof NetworkChangedError)
+    return new AIError({
+      reason: new AIError.Network({
+        message: changed.message,
+        cause: source,
+        http: input.http,
+        transport: "http",
+        operation: input.operation,
+        code: "NETWORK_CHANGED",
+        url: request.url,
+      }),
+    })
+  const idleTimeout = causeChain(source).some(
+    (item) => item instanceof StreamIdleTimeoutError || (item instanceof Error && item.message === "Stream idle timeout"),
+  )
 
   // A runtime that names its own code for the timeout reports a connection failure.
-  if ((Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source)) && code !== undefined)
+  if ((idleTimeout || Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source)) && code !== undefined)
     return transportError({ message: message ?? "HTTP transport timed out", code })
-  if (Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source))
+  if (idleTimeout || Cause.isTimeoutError(input.error) || Cause.isTimeoutError(source))
     return new AIError({
       reason: new AIError.Timeout({
-        message: message ?? "HTTP transport timed out",
+        message: idleTimeout ? "Stream idle timeout" : message ?? "HTTP transport timed out",
         cause: source,
         http: input.http,
         operation: input.operation,
         scope: source instanceof BodyTimeoutError ? source.scope : undefined,
-        timeoutMs: source instanceof BodyTimeoutError ? source.timeoutMs : undefined,
+        timeoutMs:
+          source instanceof BodyTimeoutError
+            ? source.timeoutMs
+            : idleTimeout
+              ? source instanceof StreamIdleTimeoutError
+                ? source.timeoutMs
+                : streamIdleTimeoutMs()
+              : undefined,
         url: request.url,
       }),
     })

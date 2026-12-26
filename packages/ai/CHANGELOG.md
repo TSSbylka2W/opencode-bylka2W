@@ -31,9 +31,11 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 - **Custom wire APIs:** `@opencode/ai/apis` exports 11 reusable APIs (`ChatCompletions`, `Responses`, `Messages`, `Gemini`, `Interactions`, `Converse`, `CohereChat`, `MistralChat`, `OpenAIImages`, `OpenAIEmbeddings`, `SystemOne`) for `Provider.make(...)`. `Api.make` wraps custom language transports in one async generator or Effect `Stream` with normalized requests, resolved `context.apiKey`, and client middleware.
 - **Native option pass-through:** unknown keys in `native` pass through as written on every language and media API.
 - **Runnable examples:** added Promise and Effect examples in `packages/ai/examples/`, tested offline against recorded cassettes.
+- **Request resilience:** non-blocking provider preconnect, SSE stream idle timeouts (`OPENCODE_STREAM_IDLE_TIMEOUT_MS`, default 15 seconds), and network-change detection through interface polling and background recovery probes. Retryable transport failures abort promptly instead of waiting for idle timeouts.
 
 ### Changed
 
+- **Response headers timeout:** the default wait for response headers is now 10 seconds instead of 5 minutes, configurable with `OPENCODE_HEADERS_TIMEOUT_MS`. Long-header model families keep their 10-minute default, and explicit provider or request settings take precedence.
 - **Open Responses WebSocket:** deferred HTTP fallback body serialization (when auth does not read the body) and request compression (`zstd`/`gzip`) until a WebSocket turn actually falls back to HTTP, avoiding wasted CPU and retained buffers on successful WebSocket turns.
 - **OpenAI Chat hoisted tool attachments:** image, video, and audio attachments hoisted from tool results into the trailing `user` message now emit a preceding text part with the file's `name` (when non-empty) so parallel tool results remain distinguishable; PDF `file` parts continue to carry `file.filename` directly.
 - **OpenAI Chat streaming:** added a fast-path decoder for common SSE delta frames to reduce per-chunk CPU overhead.

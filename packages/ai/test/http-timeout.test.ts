@@ -66,24 +66,90 @@ const stalledServer = Effect.gen(function* () {
 })
 
 describe("HTTP transport timeouts", () => {
-  it.effect("fails when response headers take longer than five minutes", () =>
+  it.effect("fails when response headers take longer than ten seconds", () =>
     Effect.gen(function* () {
       const fiber = yield* ai
         .generate(ai.request({ model, prompt: "Hello" }))
         .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
-      yield* TestClock.adjust("5 minutes")
+      yield* TestClock.adjust("10 seconds")
       const error = yield* Fiber.join(fiber)
 
-      expect(error.reason).toMatchObject({ _tag: "Timeout", operation: "request", scope: "headers", timeoutMs: 300_000 })
+      expect(error.reason).toMatchObject({ _tag: "Timeout", operation: "request", scope: "headers", timeoutMs: 10_000 })
     }),
   )
 
-  it.effect("fails when the response body stalls for fifteen minutes", () =>
+  it.effect("applies OPENCODE_HEADERS_TIMEOUT_MS when headers timeout is unset", () =>
+    Effect.gen(function* () {
+      process.env.OPENCODE_HEADERS_TIMEOUT_MS = "2500"
+      const fiber = yield* ai
+        .generate(ai.request({ model, prompt: "Hello" }))
+        .pipe(
+          Effect.provide(silentServer),
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_HEADERS_TIMEOUT_MS)),
+          Effect.forkChild({ startImmediately: true }),
+        )
+      yield* TestClock.adjust("2500 millis")
+      const error = yield* Fiber.join(fiber)
+
+      expect(error.reason).toMatchObject({ _tag: "Timeout", operation: "request", scope: "headers", timeoutMs: 2_500 })
+    }),
+  )
+
+  it.effect("fails when an SSE stream stalls for fifteen seconds", () =>
     Effect.gen(function* () {
       const server = yield* stalledServer
       const fiber = yield* ai
         .generate(ai.request({ model, prompt: "Hello" }))
         .pipe(Effect.provide(server.layer), Effect.flip, Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(server.stalled)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust("15 seconds")
+      const error = yield* Fiber.join(fiber)
+
+      expect(error.reason).toMatchObject({
+        _tag: "Timeout",
+        operation: "read",
+        message: "Stream idle timeout",
+        timeoutMs: 15_000,
+      })
+      expect(error.reason.http).toMatchObject({ status: 200 })
+    }),
+  )
+
+  it.effect("applies OPENCODE_STREAM_IDLE_TIMEOUT_MS", () =>
+    Effect.gen(function* () {
+      process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS = "5000"
+      const server = yield* stalledServer
+      const fiber = yield* ai
+        .generate(ai.request({ model, prompt: "Hello" }))
+        .pipe(
+          Effect.provide(server.layer),
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS)),
+          Effect.forkChild({ startImmediately: true }),
+        )
+      yield* Deferred.await(server.stalled)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust("5 seconds")
+      const error = yield* Fiber.join(fiber)
+
+      expect(error.reason).toMatchObject({ _tag: "Timeout", operation: "read", timeoutMs: 5_000 })
+    }),
+  )
+
+  it.effect("fails when the response body stalls for fifteen minutes", () =>
+    Effect.gen(function* () {
+      process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS = "1200000"
+      const server = yield* stalledServer
+      const fiber = yield* ai
+        .generate(ai.request({ model, prompt: "Hello" }))
+        .pipe(
+          Effect.provide(server.layer),
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS)),
+          Effect.forkChild({ startImmediately: true }),
+        )
       yield* Deferred.await(server.stalled)
       yield* Effect.yieldNow
       yield* TestClock.adjust("15 minutes")
@@ -138,7 +204,7 @@ describe("HTTP transport timeouts", () => {
       const fiber = yield* ai
         .generate(ai.request({ model, prompt: "Hello", http: { timeout: 0 } }))
         .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
-      yield* TestClock.adjust("5 minutes")
+      yield* TestClock.adjust("10 seconds")
       const error = yield* Fiber.join(fiber)
 
       expect(error.reason).toMatchObject({ _tag: "Timeout", scope: "headers" })
@@ -163,11 +229,11 @@ describe("HTTP transport timeouts", () => {
         const fiber = yield* ai
           .generate(ai.request({ model, prompt: "Hello", http: { timeout } }))
           .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
-        yield* TestClock.adjust("5 minutes")
+        yield* TestClock.adjust("10 seconds")
         expect((yield* Fiber.join(fiber)).reason).toMatchObject({
           _tag: "Timeout",
           scope: "headers",
-          timeoutMs: 300_000,
+          timeoutMs: 10_000,
         })
       }
 
@@ -206,10 +272,15 @@ describe("HTTP transport timeouts", () => {
 
   it.effect("disables the chunk timeout with false", () =>
     Effect.gen(function* () {
+      process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS = "1200000"
       const server = yield* stalledServer
       const fiber = yield* ai
         .generate(ai.request({ model, prompt: "Hello", http: { timeout: { chunk: false } } }))
-        .pipe(Effect.provide(server.layer), Effect.forkChild({ startImmediately: true }))
+        .pipe(
+          Effect.provide(server.layer),
+          Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS)),
+          Effect.forkChild({ startImmediately: true }),
+        )
       yield* Deferred.await(server.stalled)
       yield* Effect.yieldNow
       yield* TestClock.adjust("10 minutes")
@@ -222,10 +293,16 @@ describe("HTTP transport timeouts", () => {
 
   it.effect("applies a whole-request timeout while the body is still streaming", () =>
     Effect.gen(function* () {
+      process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS = "120000"
       const server = yield* stalledServer
       const fiber = yield* ai
         .generate(ai.request({ model, prompt: "Hello", http: { timeout: { total: 60_000, chunk: false } } }))
-        .pipe(Effect.provide(server.layer), Effect.flip, Effect.forkChild({ startImmediately: true }))
+        .pipe(
+          Effect.provide(server.layer),
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_STREAM_IDLE_TIMEOUT_MS)),
+          Effect.forkChild({ startImmediately: true }),
+        )
       yield* Deferred.await(server.stalled)
       yield* Effect.yieldNow
       yield* TestClock.adjust("1 minute")
@@ -252,7 +329,11 @@ describe("HTTP transport timeouts", () => {
       const embeddingModel = openai.embedding("text-embedding-3-small")
 
       const stringFiber = yield* ai.embedding
-        .generate({ model: embeddingModel, values: ["hi"], http: { timeout: "30 seconds" } })
+        .generate({
+          model: embeddingModel,
+          values: ["hi"],
+          http: { timeout: { total: "30 seconds", headers: false, chunk: false } },
+        })
         .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust("30 seconds")
       expect((yield* Fiber.join(stringFiber)).reason).toMatchObject({
@@ -274,7 +355,11 @@ describe("HTTP transport timeouts", () => {
       })
 
       const objectFiber = yield* ai.embedding
-        .generate({ model: embeddingModel, values: ["hi"], http: { timeout: { seconds: 10 } } })
+        .generate({
+          model: embeddingModel,
+          values: ["hi"],
+          http: { timeout: { total: { seconds: 10 }, headers: false, chunk: false } },
+        })
         .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust("10 seconds")
       expect((yield* Fiber.join(objectFiber)).reason).toMatchObject({
@@ -309,12 +394,12 @@ describe("HTTP transport timeouts", () => {
       const zeroFiber = yield* ai.embedding
         .generate({ model: embeddingModel, values: ["hi"], http: { timeout: 0 } })
         .pipe(Effect.provide(silentServer), Effect.flip, Effect.forkChild({ startImmediately: true }))
-      yield* TestClock.adjust("5 minutes")
+      yield* TestClock.adjust("10 seconds")
       expect((yield* Fiber.join(zeroFiber)).reason).toMatchObject({
         _tag: "Timeout",
         operation: "request",
         scope: "headers",
-        timeoutMs: 300_000,
+        timeoutMs: 10_000,
       })
     }),
   )

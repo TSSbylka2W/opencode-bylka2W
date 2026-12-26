@@ -8,12 +8,13 @@ import {
   HttpClientResponse,
 } from "effect/http"
 import { AIError, HttpContext, HttpRateLimitDetails } from "../schema/errors.js"
-import { parseTimeouts, type ClientTls, type RequestTimeout, type Timeouts } from "../schema/options.js"
+import { parseTimeouts, defaultTimeouts, type ClientTls, type RequestTimeout, type Timeouts } from "../schema/options.js"
 import { classifyProviderFailure, providerErrorMessage } from "../provider-error.js"
 import {
   BodyTimeoutError,
   ClientMiddleware,
   composeMiddleware,
+  CurrentAbortController,
   CurrentMiddleware,
   CurrentTimeout,
   CurrentTls,
@@ -25,10 +26,14 @@ import {
   type HttpOperation,
   type Interface,
 } from "./executor-service.js"
+import { startNetworkWatch, type NetworkWatchHandle } from "./network-watch.js"
+import { preconnect, withAbortSignal } from "./preconnect.js"
+import { StreamIdleTimeoutError, streamIdleTimeoutMs, streamIdleTimeoutReason } from "./stream-idle-timeout.js"
 
 export {
   ClientMiddleware,
   composeMiddleware,
+  CurrentAbortController,
   CurrentMiddleware,
   CurrentTimeout,
   CurrentTls,
@@ -197,6 +202,44 @@ const NO_BODY = new Set([101, 204, 205, 304])
  * Re-wraps the body behind the chunk and whole-request limits, so every way of reading it (`stream`, `text`, `json`,
  * `formData`, ...) fails cleanly once it stalls.
  */
+const isEventStream = (headers: HttpClientResponse.HttpClientResponse["headers"]) => {
+  const value = headers["content-type"]
+  return typeof value === "string" && value.toLowerCase().includes("text/event-stream")
+}
+
+const withStreamIdleTimeout = (
+  raw: HttpClientResponse.HttpClientResponse,
+  controller: AbortController,
+  idleTimeoutMs: number,
+): Stream.Stream<Uint8Array, HttpClientError.HttpClientError> =>
+  Stream.scoped(
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const pull = yield* Stream.toPull(raw.stream)
+        const timed = Effect.suspend(() =>
+          Effect.raceFirst(
+            pull,
+            Effect.sleep(Duration.millis(idleTimeoutMs)).pipe(
+              Effect.andThen(Effect.sync(() => controller.abort(streamIdleTimeoutReason()))),
+              Effect.andThen(
+                Effect.fail(
+                  new HttpClientError.HttpClientError({
+                    reason: new HttpClientError.DecodeError({
+                      request: raw.request,
+                      response: raw,
+                      cause: new StreamIdleTimeoutError(idleTimeoutMs),
+                    }),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        )
+        return Stream.fromPull(Effect.succeed(timed))
+      }),
+    ),
+  )
+
 const withBodyTimeouts = (
   raw: HttpClientResponse.HttpClientResponse,
   limits: {
@@ -204,10 +247,20 @@ const withBodyTimeouts = (
     readonly total: Duration.Duration
     readonly deadline: number | undefined
   },
+  controller: AbortController,
+  watch: NetworkWatchHandle,
 ): Effect.Effect<HttpClientResponse.HttpClientResponse> => {
-  if (NO_BODY.has(raw.status) || (!Duration.isFinite(limits.chunk) && limits.deadline === undefined))
-    return Effect.succeed(raw)
-  const chunked = raw.stream.pipe(
+  if (NO_BODY.has(raw.status))
+    return Effect.sync(() => {
+      watch.stop()
+      return raw
+    })
+  const idleTimeoutMs = streamIdleTimeoutMs()
+  const source = isEventStream(raw.headers)
+    ? withStreamIdleTimeout(raw, controller, idleTimeoutMs)
+    : raw.stream
+  const chunked = source.pipe(
+    Stream.tap(() => Effect.sync(() => watch.touch())),
     Stream.catchIf(
       (error) => error.reason._tag === "EmptyBodyError",
       () => Stream.empty,
@@ -232,7 +285,7 @@ const withBodyTimeouts = (
             ),
           ),
         )
-  return Stream.toReadableStreamEffect(body).pipe(
+  return Stream.toReadableStreamEffect(body.pipe(Stream.ensuring(Effect.sync(() => watch.stop())))).pipe(
     Effect.map((readable) =>
       HttpClientResponse.fromWeb(raw.request, new Response(readable, { status: raw.status, headers: raw.headers })),
     ),
@@ -248,6 +301,11 @@ export const make = (http: HttpClient.HttpClient): Interface => {
   ) =>
     Effect.gen(function* () {
       const started = yield* Clock.currentTimeMillis
+      const controller = new AbortController()
+      const watch = startNetworkWatch({
+        url: request.url,
+        onChanged: (error) => controller.abort(error),
+      })
       const total = timeouts.total
       const headersLimit = Duration.min(timeouts.headers, total)
       // A whole-request budget shorter than the header limit is the one that elapses first.
@@ -264,7 +322,17 @@ export const make = (http: HttpClient.HttpClient): Interface => {
               error instanceof AIError ? error : httpError({ error, request, operation: "request" }),
             ),
           )
-      const raw = yield* send.pipe(
+      const sent = Effect.gen(function* () {
+        const fetch = yield* Effect.serviceOption(FetchHttpClient.Fetch)
+        const current = Option.isNone(fetch) ? globalThis.fetch : fetch.value
+        preconnect(current, request.url)
+        const withFetch =
+          Option.isNone(fetch)
+            ? send
+            : Effect.provideService(send, FetchHttpClient.Fetch, withAbortSignal(current, controller.signal))
+        return yield* Effect.provideService(withFetch, CurrentAbortController, controller)
+      })
+      const raw = yield* sent.pipe(
         Effect.timeoutOrElse({
           duration: headersLimit,
           orElse: () =>
@@ -278,13 +346,23 @@ export const make = (http: HttpClient.HttpClient): Interface => {
               ),
             ),
         }),
+        Effect.tapError(() => Effect.sync(() => watch.stop())),
+        Effect.onInterrupt(() => Effect.sync(() => watch.stop())),
       )
       const deadline = Duration.isFinite(total) ? started + Duration.toMillis(total) : undefined
-      const response = yield* withBodyTimeouts(raw, {
-        chunk: timeouts.chunk,
-        total,
-        deadline,
-      })
+      const response = yield* withBodyTimeouts(
+        raw,
+        {
+          chunk: timeouts.chunk,
+          total,
+          deadline,
+        },
+        controller,
+        watch,
+      ).pipe(
+        Effect.tapError(() => Effect.sync(() => watch.stop())),
+        Effect.onInterrupt(() => Effect.sync(() => watch.stop())),
+      )
       return yield* statusError(response)
     })
   return Service.of({
@@ -293,10 +371,10 @@ export const make = (http: HttpClient.HttpClient): Interface => {
     execute: (request, next) =>
       Effect.gen(function* () {
         const middleware = composeMiddleware(yield* ClientMiddleware, composeMiddleware(yield* CurrentMiddleware, next))
-        const timeouts = yield* CurrentTimeout
+        const timeouts = (yield* CurrentTimeout) ?? defaultTimeouts()
         return yield* executeOnce(request, middleware, timeouts).pipe(
           Effect.provideService(CurrentMiddleware, undefined),
-          Effect.provideService(CurrentTimeout, CurrentTimeout.defaultValue()),
+          Effect.provideService(CurrentTimeout, undefined),
         )
       }),
   })
@@ -363,7 +441,13 @@ export const fetchHttpWith = (fetch: typeof globalThis.fetch): Layer.Layer<HttpC
   Layer.effect(
     HttpClient.HttpClient,
     HttpClient.HttpClient.useSync((client) =>
-      HttpClient.transformResponse(client, Effect.provideService(FetchHttpClient.Fetch, fetch)),
+      HttpClient.transformResponse(client, (effect) =>
+        Effect.gen(function* () {
+          const controller = yield* CurrentAbortController
+          const current = controller === undefined ? fetch : withAbortSignal(fetch, controller.signal)
+          return yield* Effect.provideService(effect, FetchHttpClient.Fetch, current)
+        }),
+      ),
     ),
   ).pipe(Layer.provide(FetchHttpClient.layer))
 
@@ -402,10 +486,15 @@ export const withFetch = (
 ): HttpMiddleware | undefined => {
   if (fetch === undefined) return middleware
   const send = (request: HttpClientRequest.HttpClientRequest) =>
-    HttpClient.execute(request).pipe(
-      Effect.provide(FetchHttpClient.layer),
-      Effect.provideService(FetchHttpClient.Fetch, fetch),
-    )
+    Effect.gen(function* () {
+      const controller = yield* CurrentAbortController
+      const current = controller === undefined ? fetch : withAbortSignal(fetch, controller.signal)
+      preconnect(current, request.url)
+      return yield* HttpClient.execute(request).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, current),
+      )
+    })
   return middleware === undefined ? send : (request) => middleware(request, send)
 }
 
