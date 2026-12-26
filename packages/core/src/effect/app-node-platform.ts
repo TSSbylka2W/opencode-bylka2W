@@ -3,7 +3,7 @@ import { Context, Effect, Layer, Option } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
 import { Socket } from "effect/socket"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import { httpClient } from "@opencode/util/effect/app-node-platform"
+import { httpClient, CurrentRequestSignal } from "@opencode/util/effect/app-node-platform"
 import { ClientTls } from "#client-tls"
 import { App } from "../app.js"
 import { WebSocketConstructor } from "./websocket-constructor.js"
@@ -19,6 +19,16 @@ const withoutBunTimeout = Layer.effect(
     )
   }),
 )
+
+const withAbortSignal = (fetch: typeof globalThis.fetch, signal: AbortSignal): typeof globalThis.fetch =>
+  Object.assign(
+    (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      fetch(input, {
+        ...init,
+        signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+      }),
+    { preconnect: fetch.preconnect },
+  )
 
 // Presents the model's client certificate (provider `settings.tls`) on its HTTPS requests, through this runtime's
 // certificate-capable fetch. The TLS handshake only sends it to servers that request one.
@@ -38,10 +48,12 @@ const withClientCertificate = Layer.effect(
               description: "Client certificates aren't supported on this runtime",
             }),
           })
+        const controller = yield* AI.CurrentAbortController
+        const fetch = controller === undefined ? sender.fetch : withAbortSignal(sender.fetch, controller.signal)
         const init: RequestInit = Option.getOrElse(yield* Effect.serviceOption(FetchHttpClient.RequestInit), () => ({}))
         return yield* HttpClient.execute(request).pipe(
           Effect.provide(FetchHttpClient.layer),
-          Effect.provideService(FetchHttpClient.Fetch, sender.fetch),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
           Effect.provideService(FetchHttpClient.RequestInit, {
             ...init,
             ...sender.init,
@@ -65,8 +77,15 @@ export const aiHttpClient = makeGlobalNode({
     Effect.gen(function* () {
       const userAgent = App.useragent(yield* App.Service)
       // Chat requests and provider plugins that set their own User-Agent keep it.
-      return HttpClient.mapRequest(yield* HttpClient.HttpClient, (request) =>
+      const client = HttpClient.mapRequest(yield* HttpClient.HttpClient, (request) =>
         request.headers["user-agent"] ? request : HttpClientRequest.setHeader(request, "User-Agent", userAgent),
+      )
+      return HttpClient.transformResponse(client, (effect) =>
+        Effect.gen(function* () {
+          const controller = yield* AI.CurrentAbortController
+          if (controller === undefined) return yield* effect
+          return yield* effect.pipe(Effect.provideService(CurrentRequestSignal, controller.signal))
+        }),
       )
     }),
   ).pipe(Layer.provide(withoutBunTimeout), Layer.provide(withClientCertificate)),

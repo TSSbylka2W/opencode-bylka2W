@@ -98,7 +98,7 @@ export const CREDENTIAL_KEYS = ["accessToken", "apiKey", "authToken", "gatewayAp
 const decodeTimeout = Schema.decodeUnknownOption(HttpTimeout)
 
 /** Applied to `headerTimeout` when provider settings leave it unset or invalid. */
-const DEFAULT_TIMEOUT_MS = 300_000
+const DEFAULT_TIMEOUT_MS = 10_000
 
 /**
  * Replaces `DEFAULT_TIMEOUT_MS` for model families that can send no response headers for minutes: Gemini while it
@@ -123,11 +123,19 @@ export function timeout(value: unknown) {
  * Request timeouts from provider settings, resolved for every route. `timeout` has no default. The model's catalog
  * `family` (`gemini-pro`, `deepseek-flash`, ...) picks the `headerTimeout` default.
  */
+const envHeaderTimeout = () => {
+  const raw = process.env.OPENCODE_HEADERS_TIMEOUT_MS?.trim()
+  if (!raw) return undefined
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+}
+
 export function timeouts(settings: Readonly<Record<string, unknown>>, family?: string) {
   return {
     timeout: timeout(settings.timeout),
     headerTimeout:
       timeout(settings.headerTimeout) ??
+      envHeaderTimeout() ??
       (longHeaderFamilies.some((prefix) => family?.startsWith(prefix)) ? LONG_HEADER_TIMEOUT_MS : DEFAULT_TIMEOUT_MS),
     chunkTimeout: timeout(settings.chunkTimeout) ?? DEFAULT_CHUNK_TIMEOUT_MS,
   }

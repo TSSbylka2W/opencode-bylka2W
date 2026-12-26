@@ -2,6 +2,7 @@ export * as ModelRetry from "./model-retry.js"
 
 import { AIError } from "@opencode/ai/effect"
 import { Clock, Duration, Effect, Pull, Schedule } from "effect"
+import { recoverProviderConnection } from "./provider-client.js"
 
 interface Input {
   readonly cause: AIError
@@ -34,6 +35,26 @@ const schedule = Schedule.max([
     return Effect.succeed(Duration.millis(Math.ceil(Duration.toMillis(duration))))
   }),
 )
+
+const networkSchedule = Schedule.max([
+  Schedule.min([Schedule.exponential("400 millis"), Schedule.spaced("10 seconds")]),
+  Schedule.recurs(10),
+]).pipe(
+  Schedule.setInputType<Input>(),
+  Schedule.modifyDelay(({ input, duration: delay }) => {
+    const minimum = retryAfter(input)
+    const duration = minimum === undefined ? delay : Duration.max(delay, Duration.millis(minimum))
+    return Effect.succeed(Duration.millis(Math.ceil(Duration.toMillis(duration))))
+  }),
+)
+
+const networkChangedSchedule = Schedule.max([
+  Schedule.spaced("250 millis"),
+  Schedule.recurs(10),
+]).pipe(Schedule.setInputType<Input>())
+
+export const isNetworkChanged = (error: AIError) =>
+  error.reason._tag === "Network" && error.reason.code === "NETWORK_CHANGED"
 
 // This machine has no network path to the provider: the host name didn't resolve, or there is no route or interface.
 // While that lasts every attempt fails before reaching the provider, and the outage behind it (a router restart, a
@@ -74,25 +95,40 @@ const MAX_TIMEOUT_RETRIES = 3
 
 export const policy = Effect.gen(function* () {
   const step = yield* Schedule.toStep(schedule)
+  const networkStep = yield* Schedule.toStep(networkSchedule)
+  const networkChangedStep = yield* Schedule.toStep(networkChangedSchedule)
   const unreachable = yield* Schedule.toStep(unreachableSchedule)
   let attempt = 1
   let timeouts = 0
   return (input: Input) =>
     Effect.gen(function* () {
-      if (isCertificateFailure(input.cause.reason)) return undefined
+      const reason = input.cause.reason
+      if (isCertificateFailure(reason)) return undefined
       const now = yield* Clock.currentTimeMillis
+      const selected = isUnreachable(input.cause)
+        ? unreachable
+        : isNetworkChanged(input.cause)
+          ? networkChangedStep
+          : reason._tag === "Network" || reason._tag === "Timeout"
+            ? networkStep
+            : step
       // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
-      const next = yield* (input.retry && isUnreachable(input.cause) ? unreachable : step)(now, input).pipe(
+      const next = yield* (input.retry ? selected : step)(now, input).pipe(
         Pull.catchDone(() => Effect.succeed(undefined)),
       )
       if (!next) return undefined
       const [, duration] = next
       attempt++
-      if (input.cause.reason._tag === "Timeout") timeouts++
+      if (reason._tag === "Timeout") timeouts++
+      const retry = input.retry && timeouts <= MAX_TIMEOUT_RETRIES
+      if (retry && (reason._tag === "Network" || reason._tag === "Timeout")) {
+        const url = reason.url ?? reason.http?.url
+        recoverProviderConnection(url === undefined ? {} : { url })
+      }
       return {
         attempt,
         delay: Math.ceil(Duration.toMillis(duration)),
-        retry: input.retry && timeouts <= MAX_TIMEOUT_RETRIES,
+        retry,
       }
     })
 })

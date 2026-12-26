@@ -17,6 +17,7 @@ import type {
   SharedV3ProviderOptions,
 } from "@ai-sdk/provider"
 import { Api } from "@opencode/ai"
+import { AI } from "@opencode/ai/effect"
 import {
   FinishReason,
   StreamEvent,
@@ -39,6 +40,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import type { ID, RuntimeInfo } from "./model.js"
 import { AISDKNative } from "./aisdk-native.js"
 import { AISDKProvider } from "./aisdk-provider.js"
+import { cachedRequestFetch } from "./provider-client.js"
 import { foreignConnectionKeys } from "./model/inherit.js"
 import { Provider } from "./provider.js"
 import { State } from "./state.js"
@@ -124,8 +126,6 @@ function prepareOptions(
 
   return options
 }
-
-const isFetch = (value: unknown): value is typeof globalThis.fetch => typeof value === "function"
 
 // The SDK's fetch is baked into the cached language model, so each call's `fetch` rides along in async context.
 const callFetch = new AsyncLocalStorage<Api.Fetch>()
@@ -341,13 +341,15 @@ function invalid(cause: unknown): never {
  * The provider's own `fetch` from its settings, for each request to send through. A client certificate is presented by
  * the client's own HTTP, so it wins. Bun's own timeout would end a long response before the request's timeouts do.
  */
-export function requestFetch(settings: Provider.Settings): typeof globalThis.fetch | undefined {
-  const custom = settings.fetch
-  if (Provider.tls(settings) !== undefined || !isFetch(custom)) return undefined
-  return Object.assign(
-    (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => custom(input, { ...init, timeout: false }),
-    { preconnect: custom.preconnect },
-  )
+export function requestFetch(
+  settings: Provider.Settings,
+  context?: { readonly providerID?: Provider.ID | string; readonly baseURL?: string; readonly headers?: unknown },
+): typeof globalThis.fetch | undefined {
+  const fetch = cachedRequestFetch(settings, context)
+  if (fetch === undefined) return undefined
+  const baseURL = context?.baseURL ?? settings.baseURL
+  if (typeof baseURL === "string") AI.preconnect(fetch, baseURL)
+  return fetch
 }
 
 // The AI SDK reports a failed response as an `APICallError`; the package classifies the response it describes. A
