@@ -694,7 +694,8 @@ const scenario = (
 const RETRY_GAPS = [2_000, 4_000, 8_000, ...Array<number>(7).fill(10_000)]
 // Longest possible gap per retry (+20% jitter); advancing the clock by these always fires the retry.
 const RETRY_GAPS_MAX = RETRY_GAPS.map((gap) => gap * 1.2)
-const RETRY_ATTEMPTS = RETRY_GAPS.map((_, index) => index + 2)
+const NETWORK_RETRY_GAPS = [...Array<number>(20).fill(100), 400, 800, 1_600, 3_200, 6_400, ...Array<number>(5).fill(10_000)]
+const NETWORK_RETRY_ATTEMPTS = NETWORK_RETRY_GAPS.map((_, index) => index + 2)
 
 // Subscribe before resuming; model requests can arrive before retry backoff is scheduled.
 const subscribeRetries = (s: Scenario) =>
@@ -777,6 +778,29 @@ const rateLimited = (retryAfterMs?: number) =>
   new AIError({
     reason: new AIError.RateLimit({ message: "Rate limited", retryAfterMs }),
   })
+
+const streamIdleTimeout = () =>
+  new AIError({
+    reason: new AIError.Timeout({
+      message: "Stream idle timeout",
+      operation: "read",
+      scope: "chunk",
+      timeoutMs: 15_000,
+    }),
+  })
+
+const networkRecovered = () =>
+  new AIError({
+    reason: new AIError.Network({
+      message: "Network connection recovered",
+      transport: "http",
+      operation: "read",
+      code: "NETWORK_CHANGED",
+    }),
+  })
+
+const CONTINUE_AFTER_RETRY =
+  "Your previous response was interrupted after some output was already accepted. Continue from where it stopped in the same assistant message. Do not repeat, recap, or redo anything already written or any completed tool calls, and do not ask the user questions; continue the original task automatically."
 
 const setupOverflowRecovery = Effect.fnUntraced(function* (s: Scenario) {
   yield* s.llm.push(TestLLM.text("Earlier answer", "text-earlier"))
@@ -3630,8 +3654,8 @@ describe("SessionRunnerLLM", () => {
     const compaction = yield* s.session.compact({ sessionID })
     yield* s.resume
 
-    expect(attempts).toEqual(RETRY_ATTEMPTS)
-    expect(s.requests).toHaveLength(RETRY_ATTEMPTS.length + 2)
+    expect(attempts).toEqual(NETWORK_RETRY_ATTEMPTS)
+    expect(s.requests).toHaveLength(NETWORK_RETRY_ATTEMPTS.length + 2)
     expect((yield* s.messages).find((message) => message.id === compaction.id)).toMatchObject({
       status: "failed",
       error: { type: "provider.transport", message: "Provider unavailable" },
@@ -7299,7 +7323,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   for (const failure of [providerUnavailable, websocketDisconnected]) {
-    scenario(`bounds jittered exponential backoff before output for ${failure.name}`, function* (s) {
+    scenario(`retries transport failure quickly before output for ${failure.name}`, function* (s) {
       yield* s.admit("Retry transport")
       yield* s.llm.push(TestLLM.failAfter(failure()))
       yield* s.llm.push(
@@ -7311,9 +7335,11 @@ describe("SessionRunnerLLM", () => {
       const scheduled = yield* subscribeRetries(s)
       const run = yield* s.resume.pipe(Effect.forkChild)
       yield* Queue.take(scheduled)
-      yield* TestClock.adjust("1599 millis")
+      yield* TestClock.adjust("99 millis")
       expect(s.requests).toHaveLength(1)
-      yield* TestClock.adjust("1201 millis")
+      yield* TestClock.adjust("2 millis")
+      expect(s.requests).toHaveLength(2)
+      yield* TestClock.adjust("400 millis")
       yield* Fiber.join(run)
 
       expect(s.requests).toHaveLength(2)
@@ -7682,7 +7708,53 @@ describe("SessionRunnerLLM", () => {
     expect(yield* syntheticCount).toBe(3)
   })
 
-  scenario("retries an incomplete stream cleanly from the prompt when no tool ran", function* (s) {
+  for (const [label, failure] of [
+    ["network recovery", networkRecovered],
+    ["stream idle timeout", streamIdleTimeout],
+  ] as const) {
+    scenario(`continues the same assistant after ${label} with accepted text`, function* (s) {
+      yield* s.admit("Continue accepted text")
+      yield* s.llm.push(
+        TestLLM.failAfter(
+          failure(),
+          StreamEvent.textStart({ id: "continued-text" }),
+          StreamEvent.textDelta({ id: "continued-text", text: "Partial" }),
+        ),
+      )
+      yield* s.llm.push(TestLLM.text(" recovered", "continued-text-rest"))
+
+      const scheduled = yield* subscribeRetries(s)
+      const run = yield* s.resume.pipe(Effect.forkChild)
+      const assistantID = yield* Queue.take(scheduled)
+      yield* TestClock.adjust("100 millis")
+      yield* Fiber.join(run)
+
+      expect(s.requests).toHaveLength(2)
+      expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "system"])
+      expect(s.requests[1]?.messages[1]).toMatchObject({
+        id: assistantID,
+        role: "assistant",
+        content: [{ type: "text", text: "Partial" }],
+      })
+      expect(systemTexts(s.requests[1]!)).toEqual([CONTINUE_AFTER_RETRY])
+      const context = yield* s.context
+      expect(context).toMatchObject([
+        Expected.user("Continue accepted text"),
+        Expected.assistant({ id: assistantID, finish: "stop" }, [
+          Expected.text("Partial"),
+          Expected.text(" recovered"),
+        ]),
+      ])
+      expect(requireAssistant(context).error).toBeUndefined()
+      const events = yield* recordedEventTypes(sessionID)
+      expect(events).not.toContain("session.step.failed.1")
+      expect(events.filter((type) => type === "session.step.started.1")).toHaveLength(2)
+      yield* replaySessionProjection(sessionID)
+      expect(yield* s.context).toMatchObject(context)
+    })
+  }
+
+  scenario("continues an incomplete stream in the same assistant after accepted text", function* (s) {
     const failure = incompleteStream()
     yield* s.admit("Continue partial output")
     yield* s.llm.push(
@@ -7701,17 +7773,18 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.join(run)
 
     expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue partial output" }] },
-    ])
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "system"])
+    expect(s.requests[1]?.messages[1]).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Partial" }],
+    })
+    expect(systemTexts(s.requests[1]!)).toEqual([CONTINUE_AFTER_RETRY])
     const context = yield* s.context
     expect(context).toMatchObject([
       Expected.user("Continue partial output"),
-      Expected.assistant({ finish: "error", error: { type: "provider.invalid-output" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Partial"), Expected.text("Recovered")]),
     ])
-    const assistants = context.filter((message) => message.type === "assistant")
-    expect(new Set(assistants.map((message) => message.id)).size).toBe(2)
+    expect(context.filter((message) => message.type === "assistant")).toHaveLength(1)
     expect(context.some((message) => message.type === "synthetic")).toBe(false)
     expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
     yield* replaySessionProjection(sessionID)
@@ -7735,17 +7808,19 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.join(run)
 
     expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue unknown finish" }] },
-    ])
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "system"])
+    expect(s.requests[1]?.messages[1]).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Partial" }],
+    })
+    expect(systemTexts(s.requests[1]!)).toEqual([CONTINUE_AFTER_RETRY])
     expect(yield* s.context).toMatchObject([
-      { type: "user" },
-      Expected.assistant({ finish: "error" }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+      Expected.user("Continue unknown finish"),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Partial"), Expected.text("Recovered")]),
     ])
   })
 
-  scenario("retries after a mid-stream rate limit honoring retry-after without partial text", function* (s) {
+  scenario("retries after a mid-stream rate limit honoring retry-after with partial text", function* (s) {
     yield* s.admit("Continue after rate limit")
     yield* s.llm.push(
       TestLLM.failAfter(
@@ -7765,14 +7840,16 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.join(run)
 
     expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue after rate limit" }] },
-    ])
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "system"])
+    expect(s.requests[1]?.messages[1]).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Partial" }],
+    })
+    expect(systemTexts(s.requests[1]!)).toEqual([CONTINUE_AFTER_RETRY])
     expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
     expect(yield* s.context).toMatchObject([
       Expected.user("Continue after rate limit"),
-      Expected.assistant({ finish: "error", error: { type: "provider.rate-limit" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Partial"), Expected.text("Recovered")]),
     ])
   })
 
@@ -7797,13 +7874,15 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.join(run)
 
     expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue after unknown failure" }] },
-    ])
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "system"])
+    expect(s.requests[1]?.messages[1]).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Partial" }],
+    })
+    expect(systemTexts(s.requests[1]!)).toEqual([CONTINUE_AFTER_RETRY])
     expect(yield* s.context).toMatchObject([
       Expected.user("Continue after unknown failure"),
-      Expected.assistant({ finish: "error", error: { type: "provider.unknown" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Partial"), Expected.text("Recovered")]),
     ])
   })
 
@@ -7892,13 +7971,28 @@ describe("SessionRunnerLLM", () => {
     yield* Fiber.join(run)
 
     expect(s.executions).toEqual(["settled"])
-    expect(s.requests[1]?.messages.slice(-2)).toMatchObject([
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "tool", "system"])
+    expect(s.requests[1]?.messages.slice(-3)).toMatchObject([
       {
         role: "assistant",
         content: [{ type: "tool-call", id: "call-before-close", name: "echo", input: { text: "settled" } }],
       },
       { role: "tool", content: [{ type: "tool-result", id: "call-before-close" }] },
+      { role: "system", content: [{ type: "text", text: CONTINUE_AFTER_RETRY }] },
     ])
+    const context = yield* s.context
+    expect(context).toMatchObject([
+      Expected.user("Continue after tool"),
+      Expected.assistant({ finish: "stop" }, [
+        Expected.completedTool(
+          { id: "call-before-close" },
+          { input: { text: "settled" }, content: [Expected.text("settled")] },
+        ),
+        Expected.text("Recovered"),
+      ]),
+    ])
+    expect(context.filter((message) => message.type === "assistant")).toHaveLength(1)
+    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.failed.1")
   })
 
   scenario("retries an incomplete stream from a settled local tool defect", function* (s) {
@@ -7917,21 +8011,28 @@ describe("SessionRunnerLLM", () => {
     yield* TestClock.adjust("2400 millis")
     yield* Fiber.join(run)
 
-    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "tool"])
-    expect(yield* s.context).toMatchObject([
-      { type: "user" },
-      Expected.assistant({}, [
+    expect(messageRoles(s.requests[1])).toEqual(["user", "assistant", "tool", "system"])
+    expect(s.requests[1]?.messages.at(-1)).toMatchObject({
+      role: "system",
+      content: [{ type: "text", text: CONTINUE_AFTER_RETRY }],
+    })
+    const context = yield* s.context
+    expect(context).toMatchObject([
+      Expected.user("Continue after tool defect"),
+      Expected.assistant({ finish: "stop" }, [
         Expected.failedTool(
           { id: "call-defect-before-close" },
           { error: { type: "unknown", message: "unexpected tool defect" } },
         ),
+        Expected.text("Recovered"),
       ]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
     ])
+    expect(context.filter((message) => message.type === "assistant")).toHaveLength(1)
+    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.failed.1")
   })
 
   scenario(
-    "shares retry accounting and assistant identity across transparent retries and retries after output",
+    "shares retry accounting and assistant identity across transparent retries and continuations",
     function* (s) {
       const scheduled = yield* subscribeRetries(s)
       yield* s.admit("Mix retry paths")
@@ -7952,19 +8053,17 @@ describe("SessionRunnerLLM", () => {
       }
       expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
       expect(s.requests).toHaveLength(RETRY_GAPS.length + 1)
-      // A transparent retry keeps the assistant identity; a retry after output starts a new one.
-      for (const [index, identity] of identities.entries()) {
-        if (index === 0) continue
-        if (index % 2 === 1) expect(identity).toBe(identities[index - 1])
-        else expect(identity).not.toBe(identities[index - 1])
-      }
-      const partials = outcomes.filter((outcome) => outcome === partial).length
+      expect(identities.every((identity) => identity === identities[0])).toBe(true)
       const messages = yield* s.context
-      expect(messages.filter((message) => message.type === "assistant")).toHaveLength(partials + 1)
+      expect(messages.filter((message) => message.type === "assistant")).toHaveLength(1)
+      const assistant = requireAssistant(messages)
+      expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(
+        outcomes.filter((outcome) => outcome === partial).length + 1,
+      )
       expect(messages.filter((message) => message.type === "synthetic")).toHaveLength(0)
       const events = yield* recordedEventTypes(sessionID)
       expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(RETRY_GAPS.length)
-      expect(events.filter((type) => type === "session.step.failed.1")).toHaveLength(partials + 1)
+      expect(events.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
     },
   )
 
@@ -7988,8 +8087,16 @@ describe("SessionRunnerLLM", () => {
     expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
     expect(s.requests).toHaveLength(RETRY_GAPS.length + 1)
     const context = yield* s.context
-    expect(context.filter((message) => message.type === "assistant")).toHaveLength(RETRY_GAPS.length + 1)
+    const assistants = context.filter((message) => message.type === "assistant")
+    expect(assistants).toHaveLength(1)
+    expect(requireAssistant(context).content.filter((part) => part.type === "text")).toHaveLength(
+      RETRY_GAPS.length + 1,
+    )
     expect(context.filter((message) => message.type === "synthetic")).toHaveLength(0)
+    const events = yield* recordedEventTypes(sessionID)
+    expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(RETRY_GAPS.length)
+    expect(events.filter((type) => type === "session.step.started.1")).toHaveLength(RETRY_GAPS.length + 1)
+    expect(events.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
 
     yield* s.llm.always(TestLLM.text("Continued after exhaustion", "after-exhaustion"))
     yield* s.runPrompt("Continue please")
@@ -8006,12 +8113,12 @@ describe("SessionRunnerLLM", () => {
 
     const scheduled = yield* subscribeRetries(s)
     const run = yield* s.resume.pipe(Effect.forkChild)
-    for (const delay of RETRY_GAPS_MAX) {
+    for (const delay of NETWORK_RETRY_GAPS) {
       yield* Queue.take(scheduled)
       yield* TestClock.adjust(delay)
     }
     expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
-    expect(s.requests).toHaveLength(RETRY_GAPS.length + 1)
+    expect(s.requests).toHaveLength(NETWORK_RETRY_GAPS.length + 1)
 
     const retries = yield* s.db
       .select({ data: EventTable.data })
@@ -8021,19 +8128,18 @@ describe("SessionRunnerLLM", () => {
       .all()
       .pipe(Effect.orDie)
     // Each scheduled time falls within the jittered cumulative window for that retry.
-    expect(retries).toHaveLength(RETRY_GAPS.length)
+    expect(retries).toHaveLength(NETWORK_RETRY_GAPS.length)
     let elapsed = 0
-    for (const [index, gap] of RETRY_GAPS.entries()) {
+    for (const [index, gap] of NETWORK_RETRY_GAPS.entries()) {
       elapsed += gap
-      expect(retries[index]?.data.at).toBeGreaterThanOrEqual(elapsed * 0.8)
-      expect(retries[index]?.data.at).toBeLessThanOrEqual(elapsed * 1.2)
+      expect(retries[index]?.data.at).toBe(elapsed)
     }
     expect((yield* recordedEventTypes(sessionID)).filter((type) => type === "session.step.started.1")).toHaveLength(
-      RETRY_GAPS.length + 1,
+      NETWORK_RETRY_GAPS.length + 1,
     )
     const assistant = requireAssistant(yield* s.context)
     expect(yield* recordedStepSettlementEvents(sessionID, assistant.id)).toMatchObject([
-      ...RETRY_GAPS.map(() => ({ type: "session.step.started.1" })),
+      ...NETWORK_RETRY_GAPS.map(() => ({ type: "session.step.started.1" })),
       { type: "session.step.started.1" },
       { type: "session.step.failed.1" },
     ])

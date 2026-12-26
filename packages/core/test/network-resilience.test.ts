@@ -207,27 +207,27 @@ describe("provider client cache", () => {
 })
 
 describe("network retry policy", () => {
-  it.effect("retries network changes after 250ms and ordinary network failures exponentially from 400ms", () =>
+  it.effect("retries transport failures every 100ms before backing off", () =>
     Effect.gen(function* () {
-      const changed = yield* ModelRetry.policy
+      const policy = yield* ModelRetry.policy
       const delays: Array<number> = []
-      for (let i = 0; i < 3; i++) {
-        const decision = yield* changed({ cause: networkChanged(), retry: true })
+      for (let i = 0; i < 22; i++) {
+        const decision = yield* policy({ cause: networkChanged(), retry: true })
         expect(decision?.retry).toBeTrue()
         delays.push(decision?.delay ?? -1)
       }
-      expect(delays).toEqual([250, 250, 250])
+      expect(delays).toEqual([...Array<number>(20).fill(100), 400, 800])
       const ordinary = yield* ModelRetry.policy
       const ordinaryDelays: Array<number> = []
       for (let i = 0; i < 3; i++) {
         const decision = yield* ordinary({ cause: network(), retry: true })
         ordinaryDelays.push(decision?.delay ?? -1)
       }
-      expect(ordinaryDelays).toEqual([400, 800, 1_600])
+      expect(ordinaryDelays).toEqual([100, 100, 100])
       const timeouts = yield* ModelRetry.policy
       const timeoutDecision = yield* timeouts({ cause: timeout(), retry: true })
       expect(timeoutDecision?.retry).toBeTrue()
-      expect(timeoutDecision?.delay).toBe(400)
+      expect(timeoutDecision?.delay).toBe(100)
       const limit = yield* ModelRetry.policy
       const limitDecision = yield* limit({
         cause: new AIError({ reason: new AIError.RateLimit({ message: "slow", retryAfterMs: 7_000 }) }),

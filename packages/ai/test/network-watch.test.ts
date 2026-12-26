@@ -18,7 +18,7 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe("NetworkWatch", () => {
   test("notifies on interface address changes and stops polling afterwards", async () => {
-    expect(NETWORK_WATCH_POLL_MS).toBe(500)
+    expect(NETWORK_WATCH_POLL_MS).toBe(100)
     expect(NETWORK_WATCH_SILENCE_MS).toBe(5_000)
     expect(NETWORK_WATCH_PROBE_MS).toBe(1_000)
     expect(NETWORK_WATCH_PROBE_TIMEOUT_MS).toBe(1_500)

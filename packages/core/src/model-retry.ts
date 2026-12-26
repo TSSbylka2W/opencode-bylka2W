@@ -48,10 +48,8 @@ const networkSchedule = Schedule.max([
   }),
 )
 
-const networkChangedSchedule = Schedule.max([
-  Schedule.spaced("250 millis"),
-  Schedule.recurs(10),
-]).pipe(Schedule.setInputType<Input>())
+const FAST_NETWORK_RETRY_ATTEMPTS = 20
+const FAST_NETWORK_RETRY_MS = 100
 
 export const isNetworkChanged = (error: AIError) =>
   error.reason._tag === "Network" && error.reason.code === "NETWORK_CHANGED"
@@ -96,22 +94,35 @@ const MAX_TIMEOUT_RETRIES = 3
 export const policy = Effect.gen(function* () {
   const step = yield* Schedule.toStep(schedule)
   const networkStep = yield* Schedule.toStep(networkSchedule)
-  const networkChangedStep = yield* Schedule.toStep(networkChangedSchedule)
   const unreachable = yield* Schedule.toStep(unreachableSchedule)
   let attempt = 1
   let timeouts = 0
+  let fastNetworkRetries = 0
   return (input: Input) =>
     Effect.gen(function* () {
       const reason = input.cause.reason
       if (isCertificateFailure(reason)) return undefined
+      if (
+        input.retry &&
+        (reason._tag === "Network" || reason._tag === "Timeout") &&
+        fastNetworkRetries < FAST_NETWORK_RETRY_ATTEMPTS
+      ) {
+        fastNetworkRetries++
+        attempt++
+        if (reason._tag === "Timeout") timeouts++
+        const retry = timeouts <= MAX_TIMEOUT_RETRIES
+        if (retry) {
+          const url = reason.url ?? reason.http?.url
+          recoverProviderConnection(url === undefined ? {} : { url })
+        }
+        return { attempt, delay: FAST_NETWORK_RETRY_MS, retry }
+      }
       const now = yield* Clock.currentTimeMillis
       const selected = isUnreachable(input.cause)
         ? unreachable
-        : isNetworkChanged(input.cause)
-          ? networkChangedStep
-          : reason._tag === "Network" || reason._tag === "Timeout"
-            ? networkStep
-            : step
+        : reason._tag === "Network" || reason._tag === "Timeout"
+          ? networkStep
+          : step
       // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
       const next = yield* (input.retry ? selected : step)(now, input).pipe(
         Pull.catchDone(() => Effect.succeed(undefined)),

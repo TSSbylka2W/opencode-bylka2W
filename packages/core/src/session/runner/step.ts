@@ -25,6 +25,7 @@ export type Outcome = Data.TaggedEnum<{
     readonly error: SessionError.Error
     readonly decision: SessionRunnerRetry.Decision
     readonly freshAssistant?: boolean
+    readonly continuation?: boolean
   }
   RecoverFull: {}
   Compacted: {}
@@ -346,6 +347,20 @@ export const make = Effect.gen(function* () {
           // Retry state projects onto the existing assistant, even before it has produced output.
           yield* publisher.startAssistant()
           return Outcome.Retry({ error: llmError, decision: retry })
+        }
+        if (
+          llmError &&
+          retry?.retry &&
+          publisher.hasContinuationPrefix() &&
+          !recorded.providerFailed &&
+          tools.interactions.length === 0 &&
+          !tools.interrupted
+        ) {
+          if (tools.failure !== undefined)
+            yield* publisher.failUnsettledTools(toSessionError(Cause.squash(tools.failure)))
+          yield* publisher.failUnsettledTools(RESULT_MISSING, "hosted")
+          yield* publisher.failIncompleteTools()
+          return Outcome.Retry({ error: llmError, decision: retry, continuation: true })
         }
         if (llmError) yield* publisher.failAssistant(llmError)
 

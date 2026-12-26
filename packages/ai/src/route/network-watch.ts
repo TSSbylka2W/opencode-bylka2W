@@ -1,6 +1,6 @@
 import { networkInterfaces as readNetworkInterfaces } from "node:os"
 
-export const NETWORK_WATCH_POLL_MS = 500
+export const NETWORK_WATCH_POLL_MS = 100
 export const NETWORK_WATCH_SILENCE_MS = 5_000
 export const NETWORK_WATCH_PROBE_MS = 1_000
 export const NETWORK_WATCH_PROBE_TIMEOUT_MS = 1_500

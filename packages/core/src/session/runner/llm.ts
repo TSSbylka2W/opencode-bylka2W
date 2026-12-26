@@ -54,6 +54,9 @@ const CONTINUE_AFTER_OUTPUT_LIMIT =
 const CONTINUE_AFTER_EMPTY_RESPONSE =
   "Your previous response had no visible output. Continue and produce a visible response."
 
+const CONTINUE_AFTER_RETRY =
+  "Your previous response was interrupted after some output was already accepted. Continue from where it stopped in the same assistant message. Do not repeat, recap, or redo anything already written or any completed tool calls, and do not ask the user questions; continue the original task automatically."
+
 const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
   message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
 
@@ -320,6 +323,7 @@ const layer = Layer.effect(
       let recoverSignature = true
       let recoverContinuation = true
       let retryAttempt: number | undefined
+      let retryContinuation = false
       let compactedSinceStep = false
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
@@ -335,6 +339,7 @@ const layer = Layer.effect(
         if (compacted.status === "completed") {
           mediaLimits.clearSession(sessionID)
           assistantMessageID = SessionMessage.ID.create()
+          retryContinuation = false
           compactedSinceStep = true
           continue
         }
@@ -360,6 +365,9 @@ const layer = Layer.effect(
           messages: loaded.messages,
           attachmentPaths: loaded.attachmentPaths,
         })
+        const requestMessages = retryContinuation
+          ? [...transcript.messages, Message.system(CONTINUE_AFTER_RETRY)]
+          : transcript.messages
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
@@ -369,14 +377,14 @@ const layer = Layer.effect(
             system: transcript.system,
             messages: stepLimitReached
               ? [
-                  ...transcript.messages,
+                  ...requestMessages,
                   Message.assistant(
                     endsTurnTool === undefined
                       ? MAX_STEPS_PROMPT
                       : `This is your last step: only ${endsTurnTool} will run. Call ${endsTurnTool} now with your result.`,
                   ),
                 ]
-              : transcript.messages,
+              : requestMessages,
             webSocket: "session",
             inputTokens: estimate,
           })
@@ -460,6 +468,7 @@ const layer = Layer.effect(
           }),
           Retry: Effect.fnUntraced(function* (outcome) {
             retryAttempt = outcome.decision.attempt
+            if (outcome.continuation) retryContinuation = true
             yield* retry
               .wait({
                 decision: outcome.decision,
@@ -473,7 +482,10 @@ const layer = Layer.effect(
                     : settleAssistant(sessionID, assistantMessageID),
                 ),
               )
-            if (outcome.freshAssistant) assistantMessageID = SessionMessage.ID.create()
+            if (outcome.freshAssistant) {
+              assistantMessageID = SessionMessage.ID.create()
+              retryContinuation = false
+            }
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
             // The current response is included. User input or any other finish breaks the streak.
@@ -505,6 +517,7 @@ const layer = Layer.effect(
             if (outcome.needsContinuation) return true
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
             assistantMessageID = SessionMessage.ID.create()
+            retryContinuation = false
           }),
           EmptyResponse: Effect.fn("SessionRunner.continueEmptyResponse")(function* () {
             // The current response is included. User input or any step with visible output breaks the streak.
@@ -528,11 +541,13 @@ const layer = Layer.effect(
               })
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_EMPTY_RESPONSE })
             assistantMessageID = SessionMessage.ID.create()
+            retryContinuation = false
           }),
           Compacted: Effect.fnUntraced(function* () {
             recoverOverflow = false
             mediaLimits.clearSession(sessionID)
             assistantMessageID = SessionMessage.ID.create()
+            retryContinuation = false
             compactedSinceStep = true
           }),
           TrimMedia: Effect.fnUntraced(function* () {

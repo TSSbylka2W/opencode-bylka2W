@@ -31,7 +31,7 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 - **Custom wire APIs:** `@opencode/ai/apis` exports 11 reusable APIs (`ChatCompletions`, `Responses`, `Messages`, `Gemini`, `Interactions`, `Converse`, `CohereChat`, `MistralChat`, `OpenAIImages`, `OpenAIEmbeddings`, `SystemOne`) for `Provider.make(...)`. `Api.make` wraps custom language transports in one async generator or Effect `Stream` with normalized requests, resolved `context.apiKey`, and client middleware.
 - **Native option pass-through:** unknown keys in `native` pass through as written on every language and media API.
 - **Runnable examples:** added Promise and Effect examples in `packages/ai/examples/`, tested offline against recorded cassettes.
-- **Request resilience:** non-blocking provider preconnect, SSE stream idle timeouts (`OPENCODE_STREAM_IDLE_TIMEOUT_MS`, default 15 seconds), and network-change detection through interface polling and background recovery probes. Retryable transport failures abort promptly instead of waiting for idle timeouts.
+- **Request resilience:** non-blocking provider preconnect, SSE stream idle timeouts (`OPENCODE_STREAM_IDLE_TIMEOUT_MS`, default 15 seconds), and network-change detection through 100ms interface polling and background recovery probes. Retryable transport failures retry at 100ms before exponential backoff, with timeouts capped at three retries, and abort promptly instead of waiting for idle timeouts.
 
 ### Changed
 

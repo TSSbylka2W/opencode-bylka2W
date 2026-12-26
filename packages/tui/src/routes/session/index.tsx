@@ -2993,11 +2993,28 @@ function FreeLimitNotice() {
 function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
   const theme = useTheme()
   const [seconds, setSeconds] = createSignal(0)
+  const [millis, setMillis] = createSignal<number | undefined>(
+    props.retry === undefined ? undefined : Math.max(0, props.retry.at - Date.now()),
+  )
+  const visible = () => {
+    const remaining = millis()
+    return remaining === undefined || remaining === 0 || remaining > 500
+  }
   createEffect(() => {
     const at = props.retry?.at
-    if (at === undefined) return
-    const update = () => setSeconds(Math.max(0, Math.ceil((at - Date.now()) / 1_000)))
-    if (update() === 0) return
+    if (at === undefined) {
+      setSeconds(0)
+      setMillis(undefined)
+      return
+    }
+    const update = () => {
+      const remaining = Math.max(0, at - Date.now())
+      setMillis(remaining)
+      setSeconds(Math.ceil(remaining / 1_000))
+      return remaining
+    }
+    update()
+    if (seconds() === 0) return
     const timer = setInterval(() => {
       if (update() === 0) clearInterval(timer)
     }, 1_000)
@@ -3006,12 +3023,14 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
   return (
     <Show when={props.retry}>
       {(retry) => (
-        <box paddingLeft={3}>
-          <text fg={theme.text.feedback.warning.base}>
-            ⚠ {seconds() > 0 ? `Retrying in ${seconds()}s` : "Retry due"} · attempt {retry().attempt} ·{" "}
-            {retry().error.message}
-          </text>
-        </box>
+        <Show when={visible()}>
+          <box paddingLeft={3}>
+            <text fg={theme.text.feedback.warning.base}>
+              ⚠ {seconds() > 0 ? `Retrying in ${seconds()}s` : "Retry due"} · attempt {retry().attempt} ·{" "}
+              {retry().error.message}
+            </text>
+          </box>
+        </Show>
       )}
     </Show>
   )
